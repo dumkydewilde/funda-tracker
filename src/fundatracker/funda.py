@@ -1,27 +1,75 @@
+"""Follow new Funda listings by walking their ids.
+
+Funda's search API only answers its own app: since August 2026 it wants a Firebase App
+Check token, which Google issues to a genuine installed app. Looking up one listing by id
+needs no token, and ids are handed out in order, so new listings are found by asking for
+each id after the last one seen. About 1,300 ids are issued a day and roughly one in seven
+does not exist. The approach comes from pyfunda (https://github.com/0xMH/pyfunda).
+
+Homes already stored are looked up again every so often, which adds a row to the table
+when the price or status changed.
+"""
+
 import datetime
-import json
 import logging
+import math
+import re
 import time
 import uuid
-from functools import lru_cache
-from typing import Literal
+from dataclasses import dataclass, field
 
 import xxhash
 from curl_cffi import requests
 
-logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
+DETAIL_URL = "https://listing-detail-page.funda.io/api/v4/listing/object/nl/{id}"
+SUMMARY_URL = "https://listing-detail-summary.funda.io/api/v1/listing/nl/{id}"
+NEIGHBOURHOOD_URL = (
+    "https://marketinsights.funda.io/v2/LocalInsights/preview/{neighbourhood}"
 )
+# The API turns away browsers; these are the headers Funda's Android app sends.
+HEADERS = {
+    "user-agent": "Dart/3.11 (dart:io)",
+    "x-funda-app-platform": "android",
+    "x-funda-app-version": "7.14.11",
+    "content-type": "application/json",
+    "accept-encoding": "gzip",
+}
 
-USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+# This many missing ids in a row is the end of the list. Inside it, gaps are 1 or 2 long.
+END_OF_LIST = 60
+# Funda publishes nothing on some holidays, but never for this long.
+MAX_QUIET_DAYS = 7
+BATCH_SIZE = 50
+
+# A home with one of these statuses is no longer looked up. "gone" is ours: Funda has
+# removed the listing.
+FINAL_STATUSES = ("sold", "rented", "gone")
 
 run_id = str(uuid.uuid4())
-neighbourhood_insights = {}
 
 
-def get_authorization_key():
-    # Funda seems to use a basic auth key (base64 encoded) for all anonymous requests
-    return "Basic ZjVhMjQyZGIxZmUwOjM5ZDYxMjI3LWQ1YTgtNDIxMi04NDY4LWU1NWQ0MjhjMmM2Zg=="
+class FundaBlockedError(RuntimeError):
+    """Funda refuses the request, so asking for the next listing will not help."""
+
+
+@dataclass(frozen=True)
+class Area:
+    """The surroundings of a postal code: listings within ``km_radius`` of its centre."""
+
+    postal_code: str
+    latitude: float
+    longitude: float
+    km_radius: float = 15
+
+    def distance_km(self, latitude: float, longitude: float) -> float:
+        lat1, lat2 = math.radians(self.latitude), math.radians(latitude)
+        half_dlat = (lat2 - lat1) / 2
+        half_dlon = math.radians(longitude - self.longitude) / 2
+        a = (
+            math.sin(half_dlat) ** 2
+            + math.cos(lat1) * math.cos(lat2) * math.sin(half_dlon) ** 2
+        )
+        return 2 * 6371 * math.asin(math.sqrt(a))
 
 
 def get_funda_schema():
@@ -84,348 +132,397 @@ def get_funda_schema():
     }
 
 
-def get_results(
-    postal_code4: Literal[1000, 9999],
-    km_radius: Literal[1, 2, 5, 10, 15, 30, 50, 100, None] = 1,
-    publication_date: Literal[
-        "now-1d", "now-3d", "now-5d", "now-10d", "now-30d", "no_preference"
-    ] = "no_preference",
-    offering_type: Literal["buy", "rent"] = "buy",
-    start_index: int = 0,
-    page_size: int = 100,
-):
-    """
-    Get property listings from Funda API using the new endpoint format.
-
-    Args:
-        postal_code4: 4-digit postal code for location search
-        km_radius: Search radius in kilometers
-        publication_date: Filter by publication date
-        offering_type: Type of offering (buy/rent/all)
-        start_index: Starting index for pagination
-        page_size: Number of results per page
-
-    Returns:
-        dict: API response containing property listings
-    """
-    base_url = "https://listing-search-wonen.funda.io/_msearch/template"
-
-    # Map publication_date to new format
-    publication_date_map = {
-        "now-1d": {"1": True},
-        "now-3d": {"3": True},
-        "now-5d": {"5": True},
-        "now-10d": {"10": True},
-        "now-30d": {"30": True},
-        "no_preference": {},
+def get_walk_schema():
+    return {
+        "name": "VARCHAR(50) PRIMARY KEY",
+        "last_id": "BIGINT",
+        "found_at": "TIMESTAMP",
     }
 
-    # Build query parameters for new API format
-    query_params = {
-        "collapse_projects": False,
-        "radius_search": {
-            "index": "geo-wonen-alias-prod",
-            "id": f"{postal_code4}-0",
-            "path": f"area_with_radius.{km_radius}"
-            if km_radius
-            else "area_with_radius.1",
-        },
-        "offering_type": offering_type,
-        "project_phase": {},
-        "publication_date": publication_date_map.get(publication_date, {}),
-        "availability": ["available", "negotiations", "unavailable"],
-        "free_text_search": "",
-        "page": {"from": start_index},  # Remove size parameter to match sample
-        "zoning": ["residential", "recreational"],
-        "type": ["single", "group"],
-        "sort": {"field": None, "order": None},
-        "open_house": {},
+
+def get_watch_schema():
+    return {
+        "listing_id": "BIGINT PRIMARY KEY",
+        "price": "BIGINT",
+        "status": "VARCHAR(255)",
+        "checked_at": "TIMESTAMP",
     }
 
-    # Create NDJSON request body (newline-delimited JSON)
-    index_line = {"index": "listings-wonen-searcher-alias-prod"}
-    query_line = {
-        "id": "search_result_20251211",
-        "params": query_params,
-    }  # Format as NDJSON (each JSON object on a separate line)
-    ndjson_body = json.dumps(index_line) + "\n" + json.dumps(query_line) + "\n"
 
-    headers = {
-        "accept": "application/json",
-        "content-type": "application/json",
-        "cache-control" : "no-cache",
-        "Referer": "https://www.funda.nl/",
-        "User-Agent": USER_AGENT,
+class FundaClient:
+    """Asks for one thing at a time, with a pause before each request."""
+
+    def __init__(self, delay: float = 1.0, attempts: int = 3):
+        self.delay = delay
+        self.attempts = attempts
+        self._session = requests.Session()
+        self._neighbourhoods: dict[str, dict] = {}
+
+    def _get(self, url: str) -> dict | None:
+        """The JSON at ``url``, or None when Funda has nothing there."""
+        for attempt in range(1, self.attempts + 1):
+            time.sleep(self.delay * attempt)
+            try:
+                res = self._session.get(url, headers=HEADERS, timeout=20)
+            except requests.exceptions.RequestException:
+                if attempt == self.attempts:
+                    raise
+                continue
+            if res.status_code == 200:
+                return res.json()
+            if res.status_code in (204, 404):
+                return None
+            if res.status_code in (401, 403, 429):
+                raise FundaBlockedError(
+                    f"Funda answered {res.status_code} for {url}: {res.text[:200]}"
+                )
+            if attempt == self.attempts:
+                raise RuntimeError(f"Funda answered {res.status_code} for {url}")
+        raise AssertionError("unreachable")
+
+    def listing(self, listing_id: int) -> dict | None:
+        return self._get(DETAIL_URL.format(id=listing_id))
+
+    def agent(self, listing_id: int) -> dict:
+        """Name and page of the selling agent, which only the summary carries."""
+        summary = self._get(SUMMARY_URL.format(id=listing_id)) or {}
+        return (summary.get("brokers") or [{}])[0]
+
+    def neighbourhood(self, identifier: str) -> dict:
+        """Statistics for a neighbourhood such as ``rotterdam/tarwewijk``."""
+        if not identifier:
+            return {}
+        if identifier not in self._neighbourhoods:
+            url = NEIGHBOURHOOD_URL.format(neighbourhood=identifier)
+            self._neighbourhoods[identifier] = self._get(url) or {}
+        return self._neighbourhoods[identifier]
+
+
+def _number(text) -> int | None:
+    """``"1.551 m²"`` -> 1551"""
+    match = re.match(r"\s*(\d[\d.]*)", str(text or ""))
+    return int(match[1].replace(".", "")) if match else None
+
+
+def _snake_case(text) -> str:
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", text or "").lower()
+
+
+def _characteristic(listing: dict, wanted_id: str) -> str | None:
+    """The value of one of the (nested) characteristics on a listing's page."""
+    queue = [
+        item
+        for section in listing.get("KenmerkSections") or []
+        for item in section.get("KenmerkenList") or []
+    ]
+    while queue:
+        item = queue.pop()
+        if item.get("Id") == wanted_id:
+            return item.get("Value")
+        queue.extend(item.get("KenmerkenList") or [])
+    return None
+
+
+def _price_type(price: dict) -> str:
+    if price.get("IsAuction"):
+        return "auction"
+    return "regular" if price.get("NumericSellingPrice") else "on_request"
+
+
+def _price_condition(price: dict) -> str:
+    text = price.get("SellingPrice") or ""
+    if "k.k." in text:
+        return "kosten_koper"
+    return "vrij_op_naam" if "v.o.n." in text else "unknown"
+
+
+def _energy_label(label: str | None) -> str | None:
+    """The app writes A++ as ``A2``; stored rows have the pluses."""
+    match = re.fullmatch(r"A(\d)", label or "")
+    return "A" + "+" * int(match[1]) if match else label or None
+
+
+def parse_status(listing: dict) -> str:
+    status = _snake_case(listing.get("Status"))
+    # Rows from the search API call an available listing "none".
+    return "none" if status == "available" else status
+
+
+def parse_listing(listing: dict, agent: dict, neighbourhood: dict) -> dict:
+    """One listing as a row for the ``funda`` table."""
+    address = listing["AddressDetails"]
+    price = listing.get("Price") or {}
+    fast_view = listing.get("FastView") or {}
+    insights = listing.get("ObjectInsights") or {}
+    tracking = (listing.get("Tracking") or {}).get("Values") or {}
+    return {
+        "listing_id": str(listing["Identifiers"]["GlobalId"]),
+        "agent_id": str(agent.get("officeId") or tracking.get("broker_id") or ""),
+        "agent_url": (agent.get("officePageUrl") or "").removeprefix("~"),
+        "agent_name": agent.get("name") or "",
+        "agent_association": (tracking.get("broker_association") or "").upper(),
+        "address_country": "NL",
+        "address_province": address.get("Province") or "",
+        "address_city": address.get("City") or "",
+        "address_neighbourhood": address.get("NeighborhoodName") or "",
+        "address_house_number": address.get("HouseNumber") or "",
+        "address_house_number_suffix": address.get("HouseNumberExtension") or "",
+        "address_postal_code": address.get("PostCode") or "",
+        "address_street_name": address.get("StreetName") or "",
+        "number_of_bedrooms": _number(fast_view.get("NumberOfBedrooms")),
+        "number_of_rooms": _number(_characteristic(listing, "indeling-totalrooms")),
+        "object_type": _snake_case(listing.get("ObjectType")) or None,
+        "energy_label": _energy_label(fast_view.get("EnergyLabel")),
+        "floor_area": _number(fast_view.get("LivingArea")),
+        "plot_area": _number(fast_view.get("PlotArea")),
+        "publish_date": listing.get("PublicationDate"),
+        "url_path": listing["Urls"]["FriendlyUrl"]["RelativeUrl"],
+        "status": parse_status(listing),
+        "price": price.get("NumericSellingPrice"),
+        "price_type": _price_type(price),
+        "price_condition": _price_condition(price),
+        "construction_type": "resale"
+        if listing.get("ConstructionType") == "ExistingConstruction"
+        else "newly_built",
+        "offering_type": "{buy}",
+        "description": (listing.get("ListingDescription") or {}).get("Description")
+        or "",
+        "neighbourhood_inhabitants": neighbourhood.get("inhabitants"),
+        "neighbourhood_avg_askingprice_m2": neighbourhood.get(
+            "averageAskingPricePerM2"
+        ),
+        "neighbourhood_families_with_children_pct": neighbourhood.get(
+            "familiesWithChildren"
+        ),
+        "listing_nr_of_views": _number(insights.get("Views")),
+        "listing_nr_of_saves": _number(insights.get("Saves")),
     }
 
-    res = requests.post(base_url, data=ndjson_body, headers=headers, impersonate="chrome")
 
-    if res.status_code != 200:
-        raise Exception(
-            f"Failed to get results from funda. Status code: {res.status_code}. Response: {res.text}"
-        )
-
-    return res.json()
-
-
-@lru_cache
-def get_listing_insights(listing_id):
-    url = f"https://marketinsights.funda.io/v1/objectinsights/{listing_id}"
-
-    headers = {
-        "User-Agent": USER_AGENT,
-        "Authorization": get_authorization_key(),
-    }
-
-    res = requests.get(url, headers=headers, impersonate="chrome")
-
-    if res.status_code == 200:
-        return res.json()
-    if res.status_code == 204:
-        # No insights available
-        return {}
-    else:
-        logging.error(
-            f"Failed to get listing insights for {listing_id}. Status code: {res.status_code}. Response: {res.text}"
-        )
-        return {}
-
-
-@lru_cache(maxsize=2400)
-def get_neighbourhood_insights(city, neighbourhood):
-    global neighbourhood_insights
-    neighbourhood = neighbourhood.replace("/", "-").replace(" ", "-").replace("--", "-")
-    neighbourhood_key = xxhash.xxh64(f"{city}-{neighbourhood}").hexdigest()
-    if neighbourhood_key in neighbourhood_insights:
-        return neighbourhood_insights[neighbourhood_key]
-
-    url = f"https://marketinsights.funda.io/v2/LocalInsights/preview/{city}/{neighbourhood}"
-
-    headers = {"User-Agent": USER_AGENT}
-
-    res = requests.get(url, headers=headers, impersonate="chrome")
-
-    if res.status_code == 200:
-        neighbourhood_insights[neighbourhood_key] = res.json()
-        return neighbourhood_insights[neighbourhood_key]
-    if res.status_code == 204:
-        # No insights available
-        return {}
-    else:
-        logging.error(
-            f"Failed to get listing insights for {city} - {neighbourhood}. Status code: {res.status_code}. Response: {res.text}"
-        )
-        return {}
-
-
-def parse_funda_results(results_object, use_listing_insights=True):
-    """
-    Parse Funda API results from the new API format.
-
-    Args:
-        results_object: API response object
-        use_listing_insights: Whether to fetch additional listing insights
-
-    Returns:
-        list: Parsed listing data
-    """
-    try:
-        listings = results_object["responses"][0]["hits"]["hits"]
-    except Exception as e:
-        raise Exception(f"Failed to parse results. Error: {e} — Got: {results_object}")
-
-    logging.debug(f"Parsing {len(listings)} listings...")
-    parsed_results = []
-    for listing in listings:
-        try:
-            listing_details = listing["_source"]
-            listing_parsed = {
-                "listing_id": listing["_id"],
-                "agent_id": listing_details.get("agent", [{}])[0].get("id", ""),
-                "agent_url": listing_details.get("agent", [{}])[0].get(
-                    "relative_url", ""
-                ),
-                "agent_name": listing_details.get("agent", [{}])[0].get("name", ""),
-                "agent_association": listing_details.get("agent", [{}])[0].get(
-                    "association", ""
-                ),
-                "address_country": listing_details["address"]["country"],
-                "address_province": listing_details["address"].get("province", ""),
-                "address_city": listing_details["address"].get("city", ""),
-                "address_neighbourhood": listing_details["address"].get(
-                    "neighbourhood", ""
-                ),
-                "address_municipality": listing_details["address"].get(
-                    "municipality", ""
-                ),
-                "address_house_number": listing_details["address"].get(
-                    "house_number", ""
-                ),
-                "address_house_number_suffix": listing_details["address"].get(
-                    "house_number_suffix", ""
-                ),
-                "address_postal_code": listing_details["address"]["postal_code"],
-                "address_street_name": listing_details["address"].get(
-                    "street_name", ""
-                ),
-                "number_of_bedrooms": listing_details.get("number_of_bedrooms", None),
-                "number_of_rooms": listing_details.get("number_of_rooms", None),
-                "object_type": listing_details.get("object_type", None),
-                "energy_label": listing_details.get("energy_label", None),
-                "floor_area": listing_details.get("floor_area", [None])[0],
-                "plot_area": listing_details.get("plot_area", [None])[0],
-                "publish_date": listing_details["publish_date"],
-                "url_path": listing_details["object_detail_page_relative_url"],
-                "status": listing_details.get("status", ""),
-                "price": listing_details["price"].get("selling_price", [None])[0],
-                "price_type": listing_details["price"].get("selling_price_type", ""),
-                "price_condition": listing_details["price"].get(
-                    "selling_price_condition", ""
-                ),
-                "placement_type": listing_details.get("placement_type", ""),
-                "availability": listing_details.get("availability", ""),
-                "amenities": ",".join(listing_details.get("amenities", [])),
-                "construction_date_range": f"{listing_details.get('construction_date_range', {}).get('gte', '')}~{listing_details.get('construction_date_range', {}).get('lte', '')}",
-                "construction_period": listing_details.get("construction_period", ""),
-                "construction_type": listing_details.get("construction_type", ""),
-                "offering_type": listing_details.get("offering_type", ""),
-                "project": listing_details.get("project", {}).get("id", ""),
-                "sale_date_range": f"{listing_details.get('sale_date_range', {}).get('gte', '')}~{listing_details.get('sale_date_range', {}).get('lte', '')}",
-                "selected_area": listing_details.get("selected_area", ""),
-                "description": listing_details.get("description", {}).get("dutch", ""),
-                "description_tags": listing_details.get("description", {}).get(
-                    "tags", ""
-                ),
-                "zoning": listing_details.get("zoning", ""),
-                "surrounding": ",".join(listing_details.get("surrounding", [])),
-                "exterior_space_garden_size": listing_details.get(
-                    "exterior_space_garden_size", ""
-                ),
-                "exterior_space_type": listing_details.get("exterior_space_type", ""),
-                "exterior_space_garden_orientation": listing_details.get(
-                    "exterior_space_garden_orientation", ""
-                ),
-                "garage_capacity": listing_details.get("garage_capacity", ""),
-                "garage_type": listing_details.get("garage_type", ""),
-            }
-
-            neightbourhood_insights = get_neighbourhood_insights(
-                listing_parsed["address_city"], listing_parsed["address_neighbourhood"]
-            )
-            listing_parsed["neighbourhood_inhabitants"] = neightbourhood_insights.get(
-                "inhabitants", None
-            )
-            listing_parsed["neighbourhood_avg_askingprice_m2"] = (
-                neightbourhood_insights.get("averageAskingPricePerM2", None)
-            )
-            listing_parsed["neighbourhood_families_with_children_pct"] = (
-                neightbourhood_insights.get("familiesWithChildren", None)
-            )
-
-            if use_listing_insights:
-                try:
-                    listing_insights = get_listing_insights(
-                        listing_parsed["listing_id"]
-                    )
-                    listing_parsed["listing_nr_of_views"] = listing_insights[
-                        "nrOfViews"
-                    ]
-                    listing_parsed["listing_nr_of_saves"] = listing_insights[
-                        "nrOfSaves"
-                    ]
-                except Exception as e:
-                    logging.debug(
-                        f"Failed to get listing insights for {listing_parsed['listing_id']}: {e}"
-                    )
-                    pass
-
-            parsed_results.append(listing_parsed)
-        except Exception as e:
-            print(f"Failed to parse listing. Error: {e} — {listing}")
-            continue
-
-    return parsed_results
+def matching_area(listing: dict, areas: list[Area]) -> Area | None:
+    """The nearest area a listing for sale falls in."""
+    if listing.get("OfferingType") != "Sale":
+        return None
+    coordinates = listing.get("Coordinates") or {}
+    latitude, longitude = coordinates.get("Latitude"), coordinates.get("Longitude")
+    if latitude is None or longitude is None:
+        return None
+    distances = [(area.distance_km(latitude, longitude), area) for area in areas]
+    near = [pair for pair in distances if pair[0] <= pair[1].km_radius]
+    return min(near, key=lambda pair: pair[0])[1] if near else None
 
 
 def store_results(results, table, conn):
     cursor = conn.cursor()
-    logging.debug(f"Storing {len(results)} results...")
     for result in results:
-        try:
-            data = {
-                "id": xxhash.xxh64(
-                    "~~".join([str(x) for x in result.values()])
-                ).hexdigest(),
-                **result,
-                "_processing_time": str(datetime.datetime.now()),
-                "_run_id": run_id,
-            }
+        data = {
+            "id": xxhash.xxh64(
+                "~~".join([str(x) for x in result.values()])
+            ).hexdigest(),
+            **result,
+            "_processing_time": str(datetime.datetime.now()),
+            "_run_id": run_id,
+        }
+        query = f"""
+            INSERT INTO {table}({", ".join(data.keys())})
+            VALUES({", ".join(["%s"] * len(data.keys()))})
+            ON CONFLICT (id) DO NOTHING
+        """
+        cursor.execute(query, tuple(data.values()))
 
-            query = f"""
-                INSERT INTO {table}({", ".join(data.keys())})
-                VALUES({", ".join(["%s"] * len(data.keys()))})
-                ON CONFLICT (id) DO NOTHING
-            """
 
-            cursor.execute(query, tuple(data.values()))
+def load_position(conn) -> tuple[int, datetime.datetime] | None:
+    """The newest id found so far, and when it was found."""
+    cursor = conn.cursor()
+    cursor.execute("SELECT last_id, found_at FROM funda_walk WHERE name = 'listings'")
+    return cursor.fetchone()
 
-        except Exception as e:
-            logging.error(
-                f"Error storing results for {result['listing_id']} ({result}) \n\n {query}"
+
+def save_position(conn, last_id: int) -> None:
+    conn.cursor().execute(
+        """
+        INSERT INTO funda_walk(name, last_id, found_at) VALUES('listings', %s, %s)
+        ON CONFLICT (name) DO UPDATE
+        SET last_id = EXCLUDED.last_id, found_at = EXCLUDED.found_at
+        """,
+        (last_id, datetime.datetime.now()),
+    )
+
+
+def watch(conn, listing_id: int, price: int | None, status: str) -> None:
+    """Remember what a listing looked like just now."""
+    conn.cursor().execute(
+        """
+        INSERT INTO funda_watch(listing_id, price, status, checked_at)
+        VALUES(%s, %s, %s, %s)
+        ON CONFLICT (listing_id) DO UPDATE
+        SET price = EXCLUDED.price, status = EXCLUDED.status,
+            checked_at = EXCLUDED.checked_at
+        """,
+        (listing_id, price, status, datetime.datetime.now()),
+    )
+
+
+def watch_stored_listings(conn, since: datetime.date) -> None:
+    """Start watching the homes stored since ``since`` that are not watched yet."""
+    conn.cursor().execute(
+        """
+        INSERT INTO funda_watch(listing_id, price, status, checked_at)
+        SELECT listing_id, price, status, seen_at FROM (
+            SELECT DISTINCT ON (listing_id) listing_id::bigint AS listing_id,
+                price::bigint AS price, status, _processing_time::timestamp AS seen_at
+            FROM funda
+            WHERE _processing_time::timestamp >= %s
+            ORDER BY listing_id, _processing_time::timestamp DESC
+        ) AS latest
+        ON CONFLICT (listing_id) DO NOTHING
+        """,
+        (since,),
+    )
+
+
+def load_due(conn, checked_before: datetime.datetime, limit: int) -> list[tuple]:
+    """Watched listings not looked up lately, longest ago first: id, price, status."""
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        SELECT listing_id, price, status FROM funda_watch
+        WHERE checked_at < %s AND status <> ALL(%s)
+        ORDER BY checked_at LIMIT %s
+        """,
+        (checked_before, list(FINAL_STATUSES), limit),
+    )
+    return cursor.fetchall()
+
+
+@dataclass
+class WalkResult:
+    last_id: int
+    asked: int = 0
+    found: int = 0
+    stored: int = 0
+    reached_end: bool = False
+    pending: list[dict] = field(default_factory=list, repr=False)
+
+
+def track(
+    areas: list[Area],
+    connection,
+    *,
+    start_after_id: int,
+    max_ids: int = 4000,
+    client: FundaClient | None = None,
+) -> WalkResult:
+    """Store every new listing for sale in ``areas``.
+
+    Continues after the newest id of the previous run; ``start_after_id`` is only for the
+    first. ``max_ids`` bounds one run, and the next picks up where it stopped.
+    """
+    client = client or FundaClient()
+    position = load_position(connection)
+    walk = WalkResult(last_id=position[0] if position else start_after_id)
+    listing_id = walk.last_id
+    missing_in_a_row = 0
+
+    def save() -> None:
+        # Rows first: stopping in between repeats a few listings instead of losing them.
+        store_results(walk.pending, "funda", connection)
+        for row in walk.pending:
+            watch(connection, int(row["listing_id"]), row["price"], row["status"])
+        walk.stored += len(walk.pending)
+        walk.pending.clear()
+        save_position(connection, walk.last_id)
+
+    unsaved = 0
+    try:
+        while walk.asked < max_ids:
+            listing_id += 1
+            walk.asked += 1
+            listing = client.listing(listing_id)
+            if listing is None:
+                missing_in_a_row += 1
+                if missing_in_a_row >= END_OF_LIST:
+                    walk.reached_end = True
+                    break
+                continue
+            missing_in_a_row = 0
+            area = matching_area(listing, areas)
+            if area is not None:
+                neighbourhood = listing["AddressDetails"].get("NeighborhoodIdentifier")
+                row = parse_listing(
+                    listing,
+                    client.agent(listing_id),
+                    client.neighbourhood(neighbourhood),
+                )
+                row["search_query"] = f"{area.postal_code}~{area.km_radius:g}~new"
+                walk.pending.append(row)
+            walk.found += 1
+            walk.last_id = listing_id
+            unsaved += 1
+            if unsaved >= BATCH_SIZE:
+                save()
+                unsaved = 0
+                logging.info(
+                    "At id %d: %d found, %d stored", listing_id, walk.found, walk.stored
+                )
+    finally:
+        if unsaved:
+            save()
+
+    if walk.found == 0 and position:
+        quiet = datetime.datetime.now() - position[1]
+        if quiet > datetime.timedelta(days=MAX_QUIET_DAYS):
+            raise RuntimeError(
+                f"No new listing after id {walk.last_id} in {quiet.days} days. "
+                "Funda probably changed how it numbers or serves listings."
             )
-            logging.error(e)
+    logging.info(
+        "Asked for %d ids: %d found, %d stored", walk.asked, walk.found, walk.stored
+    )
+    return walk
 
 
-def tracker(
-    postal_code, km_radius, publication_date, connection, sleep_between_requests_sec=5
-):
-    ES_MAX_RESULT_WINDOW = 10000
-    results_processed = 0
-    results_total = 1
-    page_size = 100
-    while results_processed < results_total and results_processed + page_size <= ES_MAX_RESULT_WINDOW:
-        res = get_results(
-            postal_code4=postal_code,
-            km_radius=km_radius,
-            publication_date=publication_date,
-            start_index=results_processed,
-            page_size=page_size,
-        )
+@dataclass
+class RecheckResult:
+    checked: int = 0
+    price_changed: int = 0
+    status_changed: int = 0
+    gone: int = 0
 
-        try:
-            results_total = res["responses"][0]["hits"]["total"]["value"]
-            results_current_length = len(res["responses"][0]["hits"]["hits"])
 
-        except Exception as e:
-            raise Exception(
-                f"Failed to get results from funda. Got: {res}\n\nError: {e}"
+def recheck(
+    connection,
+    *,
+    every_days: float = 7,
+    max_checks: int = 1000,
+    client: FundaClient | None = None,
+) -> RecheckResult:
+    """Look up stored homes again and add a row for each new price or status.
+
+    A home comes up once every ``every_days``, or less often when more than ``max_checks``
+    are due per run.
+    """
+    client = client or FundaClient()
+    result = RecheckResult()
+    before = datetime.datetime.now() - datetime.timedelta(days=every_days)
+    for listing_id, old_price, old_status in load_due(connection, before, max_checks):
+        listing = client.listing(listing_id)
+        result.checked += 1
+        if listing is None:
+            result.gone += 1
+            watch(connection, listing_id, old_price, "gone")
+            continue
+        price = (listing.get("Price") or {}).get("NumericSellingPrice")
+        status = parse_status(listing)
+        if (price, status) != (old_price, old_status):
+            result.price_changed += price != old_price
+            result.status_changed += status != old_status
+            neighbourhood = listing["AddressDetails"].get("NeighborhoodIdentifier")
+            row = parse_listing(
+                listing, client.agent(listing_id), client.neighbourhood(neighbourhood)
             )
-
-        if results_total == 0:
-            logging.info("No results returned.")
-            return
-
-        logging.info(
-            f"Processing results {results_processed}-{results_processed + results_current_length}/{results_total}..."
-        )
-
-        parsed_results = [
-            {**x, "search_query": f"{postal_code}~{km_radius}~{publication_date}"}
-            for x in parse_funda_results(res)
-            if x
-        ]
-
-        store_results(parsed_results, "funda", connection)
-
-        results_processed += results_current_length
-
-        time.sleep(sleep_between_requests_sec)
-
-    if results_processed >= ES_MAX_RESULT_WINDOW and results_processed < results_total:
-        logging.warning(
-            f"Reached Elasticsearch max result window ({ES_MAX_RESULT_WINDOW}). "
-            f"Processed {results_processed}/{results_total} results for postal code {postal_code}. "
-            f"Consider using a smaller radius or more restrictive date filter."
-        )
-
-    return
+            row["search_query"] = "recheck"
+            store_results([row], "funda", connection)
+        watch(connection, listing_id, price, status)
+    logging.info("Rechecked stored homes: %s", result)
+    return result
