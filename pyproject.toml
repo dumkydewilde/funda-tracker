@@ -25,7 +25,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project.scripts]
-fundatracker = "fundatracker.funda:cli"
+fundatracker = "fundatracker.cli:cli"
 
 [tool.ruff]
 line-length = 88

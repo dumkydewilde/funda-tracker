@@ -16,10 +16,10 @@ WORKDIR /usr/src/app
 COPY . .
 
 # Install any needed packages specified in requirements.txt
-RUN pip install -r requirements.txt --no-cache-dir 
+RUN pip install . --no-cache-dir 
 
-ENV POSTAL_CODES="1063 3511 2511 5613 6512 6221 8025"
-ENV PUBLICATION_DATE="now-1d"
+ENV AREAS="1012,52.373,4.893 3511,52.092,5.118"
+ENV START_AFTER_ID=8269000
 
 # Define the command to run the application
-CMD ["sh", "-c", "for postal_code in $POSTAL_CODES; do python fundatracker --postal_code $postal_code --km_radius 10 --publication_date='$PUBLICATION_DATE'; done"]
+CMD ["sh", "-c", "python -m fundatracker --start_after_id $START_AFTER_ID $(printf -- '--area %s ' $AREAS)"]

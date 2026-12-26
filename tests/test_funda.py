@@ -1,360 +1,244 @@
-import os
-import sys
-import unittest
-from unittest.mock import Mock, patch
+import copy
+import datetime
+
+import pytest
 
 from fundatracker import funda
-from tests.fixtures import (
-    EMPTY_RESPONSE,
-    MINIMAL_RESPONSE,
-    SAMPLE_RESPONSE,
-)
-
-# Add the src directory to the path to import our module
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
-
-
-class TestFundaFunctions(unittest.TestCase):
-    def setUp(self):
-        """Set up test fixtures before each test method."""
-
-        self.sample_response = SAMPLE_RESPONSE
-        self.minimal_response = MINIMAL_RESPONSE
-        self.empty_response = EMPTY_RESPONSE
-
-        funda.get_listing_insights.cache_clear()
-
-    def test_get_funda_schema(self):
-        """Test that get_funda_schema returns expected schema structure."""
-        schema = funda.get_funda_schema()
-
-        # Test that it returns a dictionary
-        self.assertIsInstance(schema, dict)
-
-        # Test some key fields exist
-        expected_fields = [
-            "id",
-            "agent_id",
-            "listing_id",
-            "address_country",
-            "address_city",
-            "price",
-            "number_of_bedrooms",
-            "number_of_rooms",
-        ]
-
-        for field in expected_fields:
-            self.assertIn(field, schema)
-
-        # Test that id field is primary key
-        self.assertIn("PRIMARY KEY", schema["id"])
-
-        # Test that integer fields are defined correctly
-        self.assertEqual(schema["number_of_bedrooms"], "INTEGER")
-        self.assertEqual(schema["price"], "INTEGER")
-
-    @patch("fundatracker.funda.requests.post")
-    @patch("fundatracker.funda.USER_AGENT", "Mozilla/5.0 Test Agent")
-    def test_get_results_success(self, mock_post):
-        """Test get_results function with successful response."""
-
-        # Mock successful response
-        mock_response = Mock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = self.sample_response
-        mock_post.return_value = mock_response
-
-        result = funda.get_results(postal_code4=1000, km_radius=5)
-
-        # Check that requests.post was called
-        mock_post.assert_called_once()
-
-        # Check the result
-        self.assertEqual(result, self.sample_response)
-
-        # Check headers were set correctly for new API
-        call_args = mock_post.call_args
-        headers = call_args[1]["headers"]
-        self.assertIn("User-Agent", headers)
-        self.assertIn("accept", headers)
-        self.assertIn("content-type", headers)
-        self.assertIn("Referer", headers)
-        self.assertEqual(headers["User-Agent"], "Mozilla/5.0 Test Agent")
-        self.assertEqual(headers["accept"], "application/json")
-        self.assertEqual(headers["content-type"], "application/json")
-        self.assertEqual(headers["Referer"], "https://www.funda.nl/")
-
-    @patch("fundatracker.funda.requests.post")
-    def test_get_results_failure(self, mock_post):
-        """Test get_results function with failed response."""
-        # Mock failed response
-        mock_response = Mock()
-        mock_response.status_code = 400
-        mock_response.text = "Bad Request"
-        mock_post.return_value = mock_response
-
-        with self.assertRaises(Exception) as context:
-            funda.get_results(postal_code4=1000, km_radius=5)
-
-        self.assertIn("Failed to get results from funda", str(context.exception))
-        self.assertIn("400", str(context.exception))
-
-    @patch("fundatracker.funda.requests.post")
-    def test_get_results_parameters(self, mock_post):
-        """Test get_results function parameter validation and query building."""
-        mock_response = Mock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = self.sample_response
-        mock_post.return_value = mock_response
-
-        # Test with different parameters
-        funda.get_results(
-            postal_code4=1000,
-            km_radius=15,
-            publication_date="now-3d",
-            offering_type="buy",
-            start_index=50,
-        )
-
-        # Verify the request was made
-        mock_post.assert_called_once()
-        call_args = mock_post.call_args
-
-        # Check that the request uses NDJSON format (data instead of json)
-        self.assertIn("data", call_args[1])
-        request_body = call_args[1]["data"]
-
-        # Parse the NDJSON format (two lines)
-        lines = request_body.strip().split("\n")
-        self.assertEqual(len(lines), 2)
-
-        import json
-
-        index_line = json.loads(lines[0])
-        query_line = json.loads(lines[1])
-
-        # Check index specification
-        self.assertEqual(index_line["index"], "listings-wonen-searcher-alias-prod")
-
-        # Check query parameters
-        params = query_line["params"]
-        self.assertEqual(params["radius_search"]["path"], "area_with_radius.15")
-        self.assertEqual(params["radius_search"]["id"], "1000-0")
-        self.assertEqual(params["offering_type"], "buy")
-        self.assertEqual(params["publication_date"], {"3": True})
-        self.assertEqual(params["page"]["from"], 50)
-
-    @patch("fundatracker.funda.get_neighbourhood_insights")
-    def test_parse_funda_results(self, mock_neighbourhood_insights):
-        """Test parse_funda_results with the new API format."""
-        # Mock neighbourhood insights
-        mock_neighbourhood_insights.return_value = {
-            "inhabitants": 50000,
-            "averageAskingPricePerM2": 8500,
-            "familiesWithChildren": 0.35,
-        }
-
-        result = funda.parse_funda_results(
-            self.sample_response, use_listing_insights=False
-        )
-
-        # Check that we got results
-        self.assertEqual(len(result), 1)
-
-        # Check key fields in parsed result
-        parsed_listing = result[0]
-        self.assertEqual(parsed_listing["listing_id"], "6965113")
-        self.assertEqual(parsed_listing["agent_id"], 24581)
-        self.assertEqual(parsed_listing["agent_name"], "Tel Krop Makelaars")
-        self.assertEqual(parsed_listing["address_city"], "Amsterdam")
-        self.assertEqual(parsed_listing["address_neighbourhood"], "Landlust")
-        self.assertEqual(parsed_listing["price"], 375000)
-        self.assertEqual(parsed_listing["number_of_bedrooms"], 2)
-        self.assertEqual(parsed_listing["number_of_rooms"], 3)
-        self.assertEqual(parsed_listing["object_type"], "apartment")
-        self.assertEqual(parsed_listing["energy_label"], "D")
-        self.assertEqual(parsed_listing["floor_area"], 51)
-        self.assertEqual(parsed_listing["plot_area"], 0)
-
-        # Check neighbourhood insights were added
-        self.assertEqual(parsed_listing["neighbourhood_inhabitants"], 50000)
-        self.assertEqual(parsed_listing["neighbourhood_avg_askingprice_m2"], 8500)
-        self.assertEqual(
-            parsed_listing["neighbourhood_families_with_children_pct"], 0.35
-        )
-
-        # Check key fields in parsed result
-        parsed_listing = result[0]
-        self.assertEqual(parsed_listing["listing_id"], "6965113")
-        self.assertEqual(parsed_listing["agent_id"], 24581)
-        self.assertEqual(parsed_listing["agent_name"], "Tel Krop Makelaars")
-        self.assertEqual(parsed_listing["address_city"], "Amsterdam")
-        self.assertEqual(parsed_listing["address_neighbourhood"], "Landlust")
-        self.assertEqual(parsed_listing["price"], 375000)
-        self.assertEqual(parsed_listing["number_of_bedrooms"], 2)
-        self.assertEqual(parsed_listing["number_of_rooms"], 3)
-        self.assertEqual(parsed_listing["object_type"], "apartment")
-        self.assertEqual(parsed_listing["energy_label"], "D")
-        self.assertEqual(parsed_listing["floor_area"], 51)
-        self.assertEqual(parsed_listing["plot_area"], 0)
-
-        # Check neighbourhood insights were added
-        self.assertEqual(parsed_listing["neighbourhood_inhabitants"], 50000)
-        self.assertEqual(parsed_listing["neighbourhood_avg_askingprice_m2"], 8500)
-        self.assertEqual(
-            parsed_listing["neighbourhood_families_with_children_pct"], 0.35
-        )
-
-    def test_parse_funda_results_invalid_format(self):
-        """Test parse_funda_results with invalid data format."""
-        invalid_data = {"invalid": "structure"}
-
-        with self.assertRaises(Exception) as context:
-            funda.parse_funda_results(invalid_data)
-
-        self.assertIn("Failed to parse results", str(context.exception))
-
-    @patch("fundatracker.funda.requests.get")
-    def test_get_listing_insights_success(self, mock_get):
-        """Test get_listing_insights with successful response."""
-        mock_response = Mock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {"nrOfViews": 150, "nrOfSaves": 25}
-        mock_get.return_value = mock_response
-
-        result = funda.get_listing_insights("12345")
-
-        self.assertEqual(result["nrOfViews"], 150)
-        self.assertEqual(result["nrOfSaves"], 25)
-        mock_get.assert_called_once()
-
-        # Check URL construction
-        call_args = mock_get.call_args
-        expected_url = "https://marketinsights.funda.io/v1/objectinsights/12345"
-        self.assertEqual(call_args[0][0], expected_url)
-
-    @patch("fundatracker.funda.requests.get")
-    def test_get_listing_insights_no_content(self, mock_get):
-        """Test get_listing_insights with 204 response."""
-        mock_response = Mock()
-        mock_response.status_code = 204
-        mock_get.return_value = mock_response
-
-        result = funda.get_listing_insights("12345")
-
-        self.assertEqual(result, {})
-
-    @patch("fundatracker.funda.requests.get")
-    def test_get_listing_insights_error(self, mock_get):
-        """Test get_listing_insights with error response."""
-        mock_response = Mock()
-        mock_response.status_code = 500
-        mock_response.text = "Internal Server Error"
-        mock_get.return_value = mock_response
-
-        result = funda.get_listing_insights("12345")
-
-        # Should return empty dict on error
-        self.assertEqual(result, {})
-
-    @patch("fundatracker.funda.requests.get")
-    @patch("fundatracker.funda.xxhash.xxh64")
-    def test_get_neighbourhood_insights_success(self, mock_xxhash, mock_get):
-        """Test get_neighbourhood_insights with successful response."""
-        # Mock hash function
-        mock_hash = Mock()
-        mock_hash.hexdigest.return_value = "test_hash"
-        mock_xxhash.return_value = mock_hash
-
-        mock_response = Mock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {
-            "inhabitants": 50000,
-            "averageAskingPricePerM2": 8500,
-            "familiesWithChildren": 0.35,
-        }
-        mock_get.return_value = mock_response
-
-        result = funda.get_neighbourhood_insights("Amsterdam", "Landlust")
-
-        self.assertEqual(result["inhabitants"], 50000)
-        self.assertEqual(result["averageAskingPricePerM2"], 8500)
-        mock_get.assert_called_once()
-
-        # Check URL construction
-        call_args = mock_get.call_args
-        expected_url = "https://marketinsights.funda.io/v2/LocalInsights/preview/Amsterdam/Landlust"
-        self.assertEqual(call_args[0][0], expected_url)
-
-    @patch("fundatracker.funda.get_neighbourhood_insights")
-    def test_parse_funda_results_missing_optional_fields(self, mock_insights):
-        """Test parse_funda_results handles missing optional fields gracefully."""
-        mock_insights.return_value = {}
-
-        result = funda.parse_funda_results(
-            self.minimal_response, use_listing_insights=False
-        )
-
-        # Should still parse without errors
-        self.assertEqual(len(result), 1)
-        parsed = result[0]
-        self.assertEqual(parsed["listing_id"], "test123")
-        self.assertEqual(parsed["address_country"], "NL")
-        self.assertEqual(parsed["url_path"], "/test/path/")
-
-        # Check that missing fields are handled gracefully
-        self.assertIsNone(parsed["price"])
-        self.assertEqual(parsed["agent_name"], "")
-        self.assertIsNone(parsed["floor_area"])
-
-    @patch("fundatracker.funda.get_neighbourhood_insights")
-    @patch("fundatracker.funda.get_listing_insights")
-    def test_parse_funda_results_with_listing_insights(
-        self, mock_listing_insights, mock_neighbourhood_insights
-    ):
-        """Test parse_funda_results with listing insights enabled."""
-        # Mock insights
-        mock_neighbourhood_insights.return_value = {"inhabitants": 50000}
-        mock_listing_insights.return_value = {"nrOfViews": 100, "nrOfSaves": 20}
-
-        result = funda.parse_funda_results(
-            self.sample_response, use_listing_insights=True
-        )
-
-        # Check that listing insights were fetched and added
-        parsed_listing = result[0]
-        self.assertEqual(parsed_listing["listing_nr_of_views"], 100)
-        self.assertEqual(parsed_listing["listing_nr_of_saves"], 20)
-
-        # Verify the insights function was called with correct ID
-        mock_listing_insights.assert_called_once_with("6965113")
-
-    def test_parse_funda_results_edge_cases(self):
-        """Test parse_funda_results with edge cases and unusual data structures."""
-        with patch("fundatracker.funda.get_neighbourhood_insights") as mock_insights:
-            mock_insights.return_value = {}
-            result = funda.parse_funda_results(
-                self.empty_response, use_listing_insights=False
-            )
-            self.assertEqual(len(result), 0)
-
-    @patch("fundatracker.funda.get_neighbourhood_insights")
-    def test_parse_funda_results_complex_fields(self, mock_insights):
-        """Test parsing of complex fields like amenities, surrounding, etc."""
-        mock_insights.return_value = {}
-
-        result = funda.parse_funda_results(
-            self.sample_response, use_listing_insights=False
-        )
-        parsed = result[0]
-
-        # Check complex field parsing
-        self.assertEqual(parsed["amenities"], "balcony,garden")
-        self.assertEqual(parsed["surrounding"], "park,school")
-        self.assertEqual(parsed["construction_date_range"], "1980~1990")
-        self.assertEqual(parsed["description"], "Mooie woning")
-
-
-if __name__ == "__main__":
-    # Run tests with more verbose output
-    unittest.main(verbosity=2)
+from fundatracker.funda import Area, FundaBlockedError, matching_area, parse_listing
+
+ROTTERDAM = Area("3011", 51.922, 4.488)
+DEN_HAAG = Area("2511", 52.078, 4.313)
+
+LISTING = {
+    "Identifiers": {"GlobalId": 100, "TinyId": "44000100"},
+    "Price": {
+        "SellingPrice": "€ 985.000 k.k.",
+        "NumericSellingPrice": 985000,
+        "IsAuction": False,
+    },
+    "KenmerkSections": [
+        {"KenmerkenList": [{"Label": "Oppervlakten", "KenmerkenList": []}]},
+        {
+            "KenmerkenList": [
+                {
+                    "Id": "indeling",
+                    "KenmerkenList": [
+                        {
+                            "Id": "indeling-totalrooms",
+                            "Value": "5 kamers (4 slaapkamers)",
+                        }
+                    ],
+                }
+            ]
+        },
+    ],
+    "Urls": {"FriendlyUrl": {"RelativeUrl": "/detail/koop/rotterdam/huis-1/44000100/"}},
+    "ListingDescription": {"Description": "Een huis."},
+    "AddressDetails": {
+        "City": "Rotterdam",
+        "Province": "Zuid-Holland",
+        "NeighborhoodName": "Tarwewijk",
+        "NeighborhoodIdentifier": "rotterdam/tarwewijk",
+        "HouseNumber": "1",
+        "HouseNumberExtension": "",
+        "PostCode": "3081XB",
+    },
+    "Coordinates": {"Latitude": 51.892, "Longitude": 4.484},
+    "Tracking": {"Values": {"broker_id": 7, "broker_association": "nvm"}},
+    "FastView": {
+        "LivingArea": "213 m²",
+        "PlotArea": "1.551 m²",
+        "NumberOfBedrooms": "4",
+        "EnergyLabel": "A2",
+    },
+    "Status": "SoldUnderReservation",
+    "ObjectType": "House",
+    "OfferingType": "Sale",
+    "ConstructionType": "ExistingConstruction",
+    "PublicationDate": "2026-12-24T00:00:00",
+    "ObjectInsights": {"Views": "1.352", "Saves": "14"},
+}
+
+
+def listing(**changes) -> dict:
+    return {**copy.deepcopy(LISTING), **changes}
+
+
+def test_a_listing_becomes_a_row_with_the_values_older_rows_use():
+    agent = {"name": "Makelaar", "officeId": 7, "officePageUrl": "~/makelaar/7-m/"}
+    row = parse_listing(LISTING, agent, {"inhabitants": 12245})
+
+    assert set(row) <= set(funda.get_funda_schema())
+    assert row["price"] == 985000
+    assert row["price_condition"] == "kosten_koper"
+    assert row["price_type"] == "regular"
+    assert row["plot_area"] == 1551
+    assert row["number_of_rooms"] == 5
+    assert row["listing_nr_of_views"] == 1352
+    assert row["energy_label"] == "A++"
+    assert row["status"] == "sold_under_reservation"
+    assert row["construction_type"] == "resale"
+    assert row["agent_url"] == "/makelaar/7-m/"
+    assert row["agent_association"] == "NVM"
+    assert row["neighbourhood_inhabitants"] == 12245
+
+
+def test_a_sparse_listing_still_becomes_a_row():
+    row = parse_listing(
+        listing(Price={}, FastView={}, ObjectInsights=None, Status="Available"), {}, {}
+    )
+    assert row["price"] is None
+    assert row["price_type"] == "on_request"
+    assert row["status"] == "none"
+    assert row["listing_nr_of_views"] is None
+
+
+def test_a_listing_belongs_to_the_nearest_area_in_reach():
+    assert matching_area(LISTING, [DEN_HAAG, ROTTERDAM]) is ROTTERDAM
+    between = listing(Coordinates={"Latitude": 51.99, "Longitude": 4.39})
+    assert matching_area(between, [ROTTERDAM, DEN_HAAG]) in (ROTTERDAM, DEN_HAAG)
+    far = listing(Coordinates={"Latitude": 53.2, "Longitude": 6.5})
+    assert matching_area(far, [ROTTERDAM]) is None
+    assert matching_area(listing(OfferingType="Rental"), [ROTTERDAM]) is None
+    assert matching_area(listing(Coordinates=None), [ROTTERDAM]) is None
+
+
+class FakeClient:
+    def __init__(self, listings: dict, blocked_at: int | None = None):
+        self.listings, self.blocked_at, self.asked = listings, blocked_at, []
+
+    def listing(self, listing_id):
+        self.asked.append(listing_id)
+        if listing_id == self.blocked_at:
+            raise FundaBlockedError("403")
+        return self.listings.get(listing_id)
+
+    def agent(self, listing_id):
+        return {}
+
+    def neighbourhood(self, identifier):
+        return {}
+
+
+@pytest.fixture
+def database(monkeypatch):
+    class Database:
+        position = None
+        rows: list = []
+
+    database = Database()
+    database.rows = []
+    monkeypatch.setattr(funda, "load_position", lambda conn: database.position)
+    monkeypatch.setattr(
+        funda,
+        "save_position",
+        lambda conn, last_id: setattr(
+            database, "position", (last_id, datetime.datetime.now())
+        ),
+    )
+    monkeypatch.setattr(
+        funda,
+        "store_results",
+        lambda rows, table, conn: database.rows.extend(copy.deepcopy(rows)),
+    )
+    database.watched = {}
+    monkeypatch.setattr(
+        funda,
+        "watch",
+        lambda conn, i, price, status: database.watched.update({i: (price, status)}),
+    )
+    monkeypatch.setattr(
+        funda,
+        "load_due",
+        lambda conn, before, limit: [
+            (i, *seen)
+            for i, seen in database.watched.items()
+            if seen[1] not in funda.FINAL_STATUSES
+        ][:limit],
+    )
+    return database
+
+
+def numbered(*ids) -> dict:
+    return {i: listing(Identifiers={"GlobalId": i}) for i in ids}
+
+
+def test_the_walk_steps_over_gaps_and_continues_from_the_last_listing(database):
+    first = FakeClient(numbered(101, 104))
+    result = funda.track([ROTTERDAM], None, start_after_id=100, client=first)
+    assert result.reached_end
+    assert [row["listing_id"] for row in database.rows] == ["101", "104"]
+    assert database.position[0] == 104
+
+    second = FakeClient(numbered(101, 104, 106))
+    funda.track([ROTTERDAM], None, start_after_id=0, client=second)
+    assert second.asked[0] == 105
+    assert database.position[0] == 106
+
+
+def test_a_run_is_bounded(database):
+    client = FakeClient(numbered(*range(1, 50)))
+    result = funda.track([ROTTERDAM], None, start_after_id=0, max_ids=10, client=client)
+    assert (result.asked, database.position[0]) == (10, 10)
+    assert not result.reached_end
+
+
+def test_a_block_fails_the_run_but_keeps_what_was_found(database):
+    client = FakeClient(numbered(1, 2, 3, 4), blocked_at=3)
+    with pytest.raises(FundaBlockedError):
+        funda.track([ROTTERDAM], None, start_after_id=0, client=client)
+    assert [row["listing_id"] for row in database.rows] == ["1", "2"]
+    assert database.position[0] == 2
+
+
+def test_a_quiet_holiday_passes_but_a_quiet_fortnight_fails(database):
+    now = datetime.datetime.now()
+    database.position = (100, now - datetime.timedelta(days=2))
+    funda.track([ROTTERDAM], None, start_after_id=0, client=FakeClient({}))
+
+    database.position = (100, now - datetime.timedelta(days=14))
+    with pytest.raises(RuntimeError, match="No new listing"):
+        funda.track([ROTTERDAM], None, start_after_id=0, client=FakeClient({}))
+
+
+@pytest.mark.parametrize("status", [401, 403, 429])
+def test_a_refusal_is_not_retried(monkeypatch, status):
+    client = funda.FundaClient(delay=0)
+    calls = []
+
+    class Response:
+        status_code, text = status, "no token provided"
+
+    monkeypatch.setattr(
+        client._session, "get", lambda *a, **k: calls.append(1) or Response()
+    )
+    with pytest.raises(FundaBlockedError):
+        client.listing(1)
+    assert len(calls) == 1
+
+
+def test_a_new_home_is_watched_and_a_price_drop_adds_a_row(database):
+    funda.track([ROTTERDAM], None, start_after_id=0, client=FakeClient(numbered(1, 2)))
+    assert set(database.watched) == {1, 2}
+
+    listings = numbered(1, 2)
+    listings[2]["Price"]["NumericSellingPrice"] = 950000
+    result = funda.recheck(None, client=FakeClient(listings))
+    assert (result.checked, result.price_changed, result.status_changed) == (2, 1, 0)
+    assert [(r["listing_id"], r["price"]) for r in database.rows] == [
+        ("1", 985000),
+        ("2", 985000),
+        ("2", 950000),
+    ]
+
+    # The new price is now the known one.
+    assert funda.recheck(None, client=FakeClient(listings)).price_changed == 0
+
+
+def test_a_home_is_followed_until_it_is_sold_or_removed(database):
+    funda.track([ROTTERDAM], None, start_after_id=0, client=FakeClient(numbered(1, 2)))
+    sold = {1: listing(Identifiers={"GlobalId": 1}, Status="Sold")}
+    result = funda.recheck(None, client=FakeClient(sold))
+    assert (result.status_changed, result.gone) == (1, 1)
+    assert database.rows[-1]["status"] == "sold"
+    assert funda.recheck(None, client=FakeClient(sold)).checked == 0
